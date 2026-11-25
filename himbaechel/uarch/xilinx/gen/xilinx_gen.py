@@ -9,7 +9,7 @@ from collections import defaultdict
 import parse_sdf
 sys.path.append(path.join(path.dirname(__file__), "../../.."))
 from himbaechel_dbgen.chip import *
-from xilinx_timing import TimingDir
+from xilinx_timing import TimingDir, value
 
 # The timing directory's delays, where one is given (`--timing`).
 timing_file = None
@@ -541,6 +541,22 @@ def carry_di_arcs(slicem_sdf, slicel_sdf):
     return [parse_sdf.IOPath(src, dst, envelope([e.rising for e in arcs]), envelope([e.falling for e in arcs]))
             for (src, dst), arcs in sorted(groups.items())]
 
+
+def srl_input_checks(sdf):
+    """Collect the data and enable checks of the packed O6 shift register."""
+    def envelope(delays):
+        lo = round(min(d.minv for d in delays) * 1000)
+        hi = round(max(d.maxv for d in delays) * 1000)
+        return value((lo, hi, lo, hi))
+
+    checks = {}
+    for pin in ("WE", "DI1", "DI2"):
+        entries = [e for (kind, _), cell in sdf.cells.items() if kind == "LUT_OR_MEM6SHFREG"
+                   for e in cell.entries if isinstance(e, parse_sdf.SetupHoldCheck) and e.pin == pin and e.clock == "CLK"]
+        if entries:
+            checks[pin] = (envelope([e.setup for e in entries]), envelope([e.hold for e in entries]))
+    return checks
+
 def import_sdf_timings(variant, sdfcell):
     # TODO: anything other than comb
     for entry in sdfcell.entries:
@@ -962,18 +978,21 @@ def main():
         # --timing-cal "clk_q" [min, max] (ps): the flip-flop's clock to out, measured, in place of the stub
         if TIMING_CAL is not None and "clk_q" in TIMING_CAL:
             ff_clk_q = TimingValue(int(TIMING_CAL["clk_q"][0]), int(TIMING_CAL["clk_q"][1]))
-        def add_lut_timing(lut):
+        def add_lut_timing(lut, input_checks=None):
             for i in range(1, 6+1):
                 lut.add_comb_arc(f"A{i}", "O6", lut_delay or TimingValue(100, 125))
                 if i <= 5: lut.add_comb_arc(f"A{i}", "O5", lut_delay or TimingValue(120, 150))
             for i in range(1, 8+1):
                 lut.add_setup_hold("CLK", f"WA{i}", ClockEdge.RISING, cal_pair("setup", "WA", TimingValue(100, 500)),
                     cal_pair("hold", "WA", TimingValue(100, 200)))
-            lut.add_setup_hold("CLK", "WE", ClockEdge.RISING, cal_pair("setup", "WE", TimingValue(100, 600)), cal_pair("hold", "WE", TimingValue(100, 100)))
-            lut.add_setup_hold("CLK", "DI1", ClockEdge.RISING, cal_pair("setup", "DI", TimingValue(100, 100)), cal_pair("hold", "DI", TimingValue(100, 100)))
             # DI2 is the data input of the O6 half of a 32-deep LUT-RAM (RAMD32 at
             # O6) and of an SRL16E: without a setup check those writes go untimed.
-            lut.add_setup_hold("CLK", "DI2", ClockEdge.RISING, cal_pair("setup", "DI", TimingValue(100, 100)), cal_pair("hold", "DI", TimingValue(100, 100)))
+            for pin in ("WE", "DI1", "DI2"):
+                default = (TimingValue(100, 600 if pin == "WE" else 100), TimingValue(100, 100))
+                setup, hold = (input_checks or {}).get(pin, default)
+                cal_pin = "WE" if pin == "WE" else "DI"
+                lut.add_setup_hold("CLK", pin, ClockEdge.RISING,
+                    cal_pair("setup", cal_pin, setup), cal_pair("hold", cal_pin, hold))
         add_lut_timing(ch.timing.add_cell_variant("DEFAULT", "SLICE_LUTX"))
         ff = ch.timing.add_cell_variant("DEFAULT", "SLICE_FFX")
         # --timing-cal "setup" / "hold" {D, CE, SR} (ps, [min, max]): the flip-flop's, measured, in place of the stubs
@@ -1049,7 +1068,7 @@ def main():
             if any(delay is None for port, delay in clock_outs):
                 continue
             mem = ch.timing.add_cell_variant("DEFAULT", variant)
-            add_lut_timing(mem)
+            add_lut_timing(mem, srl_input_checks(slicem_sdf) if variant == "X_LUT_AS_SRL" else None)
             for port, delay in clock_outs:
                 mem.add_clock_out("CLK", port, ClockEdge.RISING, delay)
 
